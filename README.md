@@ -1,0 +1,2 @@
+# MagickQuiz
+Quiz website
