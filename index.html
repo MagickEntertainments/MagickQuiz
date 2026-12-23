@@ -10,6 +10,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Outfit:wght@600;700;800;900&display=swap" rel="stylesheet" />
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <script>
     tailwind.config = {
       theme: {
@@ -128,15 +130,22 @@
   <script>
     /*************************************************************************
      * MAGICK ENTERTAINMENTS — INTERACTIVE QUIZ APP
-     * Complete single-file application with BroadcastChannel + localStorage
-     * real-time sync, Web Audio API music synthesizer, Canvas comedy
-     * animations, SVG QR generator, and Fair Play browser event detection.
+     * Complete single-file application with Supabase Realtime sync, Web Audio
+     * API music synthesizer, Canvas comedy
+     * animations, scannable room QR codes, and Fair Play browser event detection.
      *************************************************************************/
 
-    const STORAGE_KEY = 'magick_quiz_state_v1';
+    const SUPABASE_URL = 'https://yylcqwwkdiqhiiupkntv.supabase.co';
+    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_S5SQSwdnCs0lOL9oDKA3iQ_eIQgCDaa';
+    const ROOM_QUERY_VALUE = new URLSearchParams(window.location.search).get('room');
+    const ROOM_CODE_FROM_URL = ROOM_QUERY_VALUE && /^[A-Z0-9_-]{1,32}$/i.test(ROOM_QUERY_VALUE.trim())
+      ? ROOM_QUERY_VALUE.trim().toUpperCase()
+      : null;
+    const supabaseClient = window.supabase?.createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY) || null;
     const HOST_AUTH_KEY = 'magick_host_auth_v1';
     const PLAYER_SESSION_KEY = 'magick_player_session_v1';
     const CHANNEL = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('magick_quiz_channel') : null;
+    const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
     // 8 Pre-designed Branding Themes
     const THEMES = {
@@ -252,22 +261,23 @@
       };
     }
 
-    // Load / Save State
-    function loadState() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY);
-        if (!raw) return createInitialState();
-        return JSON.parse(raw);
-      } catch (e) {
-        return createInitialState();
-      }
-    }
-
-    let state = loadState();
-    let currentMode = 'host'; // host | bigscreen | player
+    // Shared quiz state lives in Supabase; only the player's local session stays in this browser.
+    let state = createInitialState();
+    if (ROOM_CODE_FROM_URL) state.joinCode = ROOM_CODE_FROM_URL;
+    let roomCode = ROOM_CODE_FROM_URL || state.joinCode;
+    let currentMode = ROOM_QUERY_VALUE ? 'player' : 'host'; // host | bigscreen | player
     let hostSubTab = 'live';  // live | builder | participants | fairplay | entertainment | branding
     let hostAuthenticated = sessionStorage.getItem(HOST_AUTH_KEY) === 'true';
-    let playerSession = JSON.parse(localStorage.getItem(PLAYER_SESSION_KEY) || 'null');
+    let playerSession = null;
+    try {
+      playerSession = JSON.parse(localStorage.getItem(PLAYER_SESSION_KEY) || 'null');
+    } catch (e) {
+      localStorage.removeItem(PLAYER_SESSION_KEY);
+    }
+    if (playerSession?.roomCode !== roomCode) {
+      playerSession = null;
+      localStorage.removeItem(PLAYER_SESSION_KEY);
+    }
     let timerInterval = null;
     let audioCtx = null;
     let activeOscNodes = [];
@@ -275,15 +285,268 @@
     let fairPlayBlurStart = null;
     let bankSearch = '';
     let bankFilterCat = 'All';
+    let pendingRoomState = null;
+    let roomWriteTimer = null;
+    let roomWriteInFlight = false;
+    let roomInitialized = false;
+    const shownSyncErrors = new Set();
+    const pendingAnswerKeys = new Set();
+    const pendingAnswerRows = new Map();
+    const pendingFairPlayRows = [];
 
     function saveState(broadcast = true) {
       state.updatedAt = Date.now();
+      if (roomInitialized && broadcast && CHANNEL) CHANNEL.postMessage({ type: 'STATE_UPDATE', roomCode, state });
+      queueRoomStateWrite();
+    }
+
+    function showSyncError(operation, error) {
+      console.error(`Supabase ${operation} failed:`, error);
+      if (shownSyncErrors.has(operation)) return;
+      shownSyncErrors.add(operation);
+      showToast(`Supabase ${operation} failed. Check the table schema and access policies.`, 'danger');
+    }
+
+    function queueRoomStateWrite() {
+      if (!roomInitialized || !supabaseClient || !roomCode) return;
+      pendingRoomState = JSON.parse(JSON.stringify(state));
+      clearTimeout(roomWriteTimer);
+      roomWriteTimer = setTimeout(flushRoomState, 150);
+    }
+
+    async function flushRoomState() {
+      if (roomWriteInFlight || !pendingRoomState) return;
+      const snapshot = pendingRoomState;
+      pendingRoomState = null;
+      roomWriteInFlight = true;
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-        if (broadcast && CHANNEL) CHANNEL.postMessage({ type: 'STATE_UPDATE', state });
-      } catch (e) {
-        console.warn('Storage error:', e);
+        const { error } = await supabaseClient
+          .from('quiz_rooms')
+          .upsert({ room_code: roomCode, state: snapshot, updated_at: new Date().toISOString() }, { onConflict: 'room_code' });
+        if (error) showSyncError('room state sync', error);
+      } catch (error) {
+        showSyncError('room state sync', error);
+      } finally {
+        roomWriteInFlight = false;
       }
+      if (pendingRoomState) flushRoomState();
+    }
+
+    function roomJoinUrl(code = state.joinCode) {
+      const url = new URL(window.location.href);
+      url.searchParams.set('room', code);
+      return url.toString();
+    }
+
+    function showPlayerRow(row, updateScore = true) {
+      const existing = state.players.find(player => player.id === row.id);
+      const updated = {
+        ...(existing || {
+          id: row.id,
+          prevRank: state.players.length + 1,
+          consented: true,
+          warnings: 0,
+          disqualified: false,
+          joinedAt: Date.now(),
+        }),
+        name: row.name,
+        photo: row.photo_url || '',
+        score: existing && !updateScore ? existing.score : Number(row.score) || 0,
+      };
+      const changed = !existing || existing.name !== updated.name || existing.photo !== updated.photo || existing.score !== updated.score;
+      if (!changed) return;
+      if (existing) Object.assign(existing, updated);
+      else state.players.push(updated);
+      if (currentMode === 'host' && roomInitialized) saveState();
+      else render();
+      for (const [answerId, answerRow] of pendingAnswerRows) {
+        if (answerRow.player_id === row.id) {
+          pendingAnswerRows.delete(answerId);
+          handleAnswerRow(answerRow);
+        }
+      }
+      for (let index = pendingFairPlayRows.length - 1; index >= 0; index--) {
+        if (pendingFairPlayRows[index].player_id === row.id) {
+          const [fairPlayRow] = pendingFairPlayRows.splice(index, 1);
+          applyFairPlayRow(fairPlayRow);
+        }
+      }
+    }
+
+    async function persistPlayer(player) {
+      if (!roomInitialized || !supabaseClient || !UUID_PATTERN.test(player.id)) return;
+      try {
+        const { error } = await supabaseClient.from('quiz_players').upsert({
+          id: player.id,
+          room_code: roomCode,
+          name: player.name,
+          photo_url: player.photo || null,
+          score: player.score,
+        }, { onConflict: 'id' });
+        if (error) showSyncError('player sync', error);
+      } catch (error) {
+        showSyncError('player sync', error);
+      }
+    }
+
+    function getQuestionPosition(questionId) {
+      for (let roundIdx = 0; roundIdx < state.rounds.length; roundIdx++) {
+        const questionIdx = state.rounds[roundIdx].questions.findIndex(question => question.id === questionId);
+        if (questionIdx >= 0) return { roundIdx, questionIdx, question: state.rounds[roundIdx].questions[questionIdx] };
+      }
+      return null;
+    }
+
+    function handleAnswerRow(row, live = true) {
+      const position = getQuestionPosition(row.question_id);
+      const player = state.players.find(item => item.id === row.player_id);
+      if (!position) return;
+      if (!player) {
+        pendingAnswerRows.set(row.id, row);
+        return;
+      }
+      const submissionKey = `${position.roundIdx}_${position.questionIdx}_${row.player_id}`;
+      if (state.submissions[submissionKey]) return;
+      const answer = row.answer;
+      const correct = position.question.format === 'short'
+        ? answer.trim().toLowerCase() === position.question.answer.toLowerCase()
+        : answer === position.question.answer;
+      const round = state.rounds[position.roundIdx];
+      const basePoints = position.question.points * (round.multiplier || 1);
+      const pointsAwarded = live && correct && currentMode === 'host' && state.phase === 'question' && state.timerRemaining > 0
+        && position.roundIdx === state.currentRoundIdx && position.questionIdx === state.currentQuestionIdx
+        ? basePoints + (state.settings.speedBonus ? state.timerRemaining * 2 : 0)
+        : 0;
+      state.submissions[submissionKey] = {
+        playerId: row.player_id,
+        answer,
+        correct,
+        pointsAwarded,
+        basePoints,
+        timestamp: Date.now(),
+      };
+      if (currentMode === 'host') {
+        if (pointsAwarded > 0) adjustPlayerScore(row.player_id, pointsAwarded, `Answered Q${position.questionIdx + 1}`);
+        else if (roomInitialized) saveState();
+      } else {
+        render();
+      }
+    }
+
+    function applyFairPlayRow(row) {
+      const player = state.players.find(item => item.id === row.player_id);
+      if (!player) {
+        pendingFairPlayRows.push(row);
+        return;
+      }
+      const signature = `${row.player_id}|${row.event_type}|${row.duration_ms}`;
+      player.warnings = (player.warnings || 0) + 1;
+      state.fairPlayLog.unshift({
+        id: `fp_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+        syncSignature: signature,
+        playerId: player.id,
+        playerName: player.name,
+        event: row.event_type,
+        durationSec: Math.round((Number(row.duration_ms) || 0) / 1000),
+        time: new Date().toLocaleTimeString(),
+        status: player.warnings >= state.settings.warnThreshold && state.settings.strictFairPlay ? 'Escalated' : 'Logged',
+      });
+      if (currentMode === 'host' && roomInitialized) saveState();
+      else render();
+    }
+
+    async function initializeSupabase() {
+      if (!supabaseClient) throw new Error('Supabase client library did not load.');
+      if (ROOM_QUERY_VALUE && !ROOM_CODE_FROM_URL) throw new Error('The room code in this URL is invalid.');
+
+      const { data: room, error: roomError } = await supabaseClient
+        .from('quiz_rooms')
+        .select('state')
+        .eq('room_code', roomCode)
+        .maybeSingle();
+      if (roomError) throw roomError;
+      if (room?.state) {
+        state = room.state;
+        state.joinCode = roomCode;
+      } else {
+        state.joinCode = roomCode;
+        const { error } = await supabaseClient
+          .from('quiz_rooms')
+          .upsert({ room_code: roomCode, state, updated_at: new Date().toISOString() }, { onConflict: 'room_code' });
+        if (error) throw error;
+      }
+
+      const [playersResult, answersResult, fairPlayResult] = await Promise.all([
+        supabaseClient.from('quiz_players').select('id,room_code,name,photo_url,score').eq('room_code', roomCode),
+        supabaseClient.from('quiz_answers').select('id,room_code,player_id,question_id,answer').eq('room_code', roomCode),
+        supabaseClient.from('quiz_fair_play').select('room_code,player_id,event_type,duration_ms').eq('room_code', roomCode),
+      ]);
+      for (const result of [playersResult, answersResult, fairPlayResult]) {
+        if (result.error) throw result.error;
+      }
+      playersResult.data.forEach(row => showPlayerRow(row, false));
+      answersResult.data.forEach(row => handleAnswerRow(row, false));
+      const savedFairPlayCounts = new Map();
+      state.fairPlayLog.forEach(item => {
+        const signature = item.syncSignature || `${item.playerId}|${item.event}|${(item.durationSec || 0) * 1000}`;
+        savedFairPlayCounts.set(signature, (savedFairPlayCounts.get(signature) || 0) + 1);
+      });
+      fairPlayResult.data.forEach(row => {
+        const signature = `${row.player_id}|${row.event_type}|${row.duration_ms}`;
+        const savedCount = savedFairPlayCounts.get(signature) || 0;
+        if (savedCount > 0) savedFairPlayCounts.set(signature, savedCount - 1);
+        else applyFairPlayRow(row);
+      });
+      applyTheme();
+      render();
+
+      const roomChannel = supabaseClient.channel(`quiz-room-${roomCode}`)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'quiz_rooms', filter: `room_code=eq.${roomCode}` }, payload => {
+          const incoming = payload.new?.state;
+          if (!incoming || Number(incoming.updatedAt) < Number(state.updatedAt)) return;
+          state = incoming;
+          state.joinCode = roomCode;
+          applyTheme();
+          render();
+        })
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'quiz_players', filter: `room_code=eq.${roomCode}` }, payload => {
+          if (payload.eventType === 'DELETE') {
+            const before = state.players.length;
+            state.players = state.players.filter(player => player.id !== payload.old.id);
+            if (state.players.length !== before) {
+              if (currentMode === 'host') saveState();
+              else render();
+            }
+          } else if (payload.new) {
+            showPlayerRow(payload.new);
+          }
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'quiz_answers', filter: `room_code=eq.${roomCode}` }, payload => {
+          if (payload.new) handleAnswerRow(payload.new);
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'quiz_fair_play', filter: `room_code=eq.${roomCode}` }, payload => {
+          if (payload.new) applyFairPlayRow(payload.new);
+        })
+        .subscribe((status, error) => {
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') showSyncError('Realtime connection', error || status);
+        });
+      roomInitialized = true;
+      if (currentMode === 'host') saveState();
+    }
+
+    async function submitFairPlayEvent(eventType, durationMs) {
+      if (!roomInitialized || !supabaseClient) {
+        showSyncError('fair-play event sync', 'Supabase is unavailable.');
+        return;
+      }
+      return supabaseClient.from('quiz_fair_play').insert({
+        room_code: roomCode,
+        player_id: playerSession.id,
+        event_type: eventType,
+        duration_ms: durationMs,
+      }).then(({ error }) => {
+        if (error) showSyncError('fair-play event sync', error);
+      }).catch(error => showSyncError('fair-play event sync', error));
     }
 
     function applyTheme() {
@@ -299,7 +562,7 @@
 
     if (CHANNEL) {
       CHANNEL.onmessage = (ev) => {
-        if (ev.data && ev.data.type === 'STATE_UPDATE' && ev.data.state) {
+        if (ev.data && ev.data.type === 'STATE_UPDATE' && ev.data.roomCode === roomCode && ev.data.state) {
           state = ev.data.state;
           applyTheme();
           render();
@@ -307,18 +570,17 @@
       };
     }
 
-    // Fallback cross-tab sync via storage event
-    window.addEventListener('storage', (e) => {
-      if (e.key === STORAGE_KEY && e.newValue) {
-        try {
-          state = JSON.parse(e.newValue);
-          applyTheme();
-          render();
-        } catch (_) {}
-      }
-    });
-
     // Toast & Custom Modal Helpers (Never use alert/confirm)
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      })[char]);
+    }
+
     function showToast(msg, type = 'info') {
       const root = document.getElementById('toast-root');
       const el = document.createElement('div');
@@ -350,11 +612,11 @@
     function confirmAction(title, message, onConfirm, confirmLabel = 'Confirm', isDanger = false) {
       window._pendingModalConfirm = () => { closeModal(); onConfirm(); };
       openModal(`
-        <h3 class="font-display text-xl font-bold text-white mb-2">${title}</h3>
-        <p class="text-slate-300 text-sm mb-6">${message}</p>
+        <h3 class="font-display text-xl font-bold text-white mb-2">${escapeHtml(title)}</h3>
+        <p class="text-slate-300 text-sm mb-6">${escapeHtml(message)}</p>
         <div class="flex justify-end gap-3">
           <button onclick="closeModal()" class="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-sm font-semibold">Cancel</button>
-          <button onclick="window._pendingModalConfirm()" class="px-4 py-2 rounded-xl text-sm font-semibold text-white ${isDanger ? 'bg-red-600 hover:bg-red-500' : 'bg-purple-600 hover:bg-purple-500'}">${confirmLabel}</button>
+          <button onclick="window._pendingModalConfirm()" class="px-4 py-2 rounded-xl text-sm font-semibold text-white ${isDanger ? 'bg-red-600 hover:bg-red-500' : 'bg-purple-600 hover:bg-purple-500'}">${escapeHtml(confirmLabel)}</button>
         </div>
       `);
     }
@@ -417,7 +679,7 @@
     }
 
     /*************************************************************************
-     * HELPERS: CURRENT QUESTION, SORTED PLAYERS, QR CODE SVG
+     * HELPERS: CURRENT QUESTION, SORTED PLAYERS, ROOM QR CODE
      *************************************************************************/
     function getCurrentRound() { return state.rounds[state.currentRoundIdx] || null; }
     function getCurrentQuestion() {
@@ -428,43 +690,24 @@
       return [...state.players].sort((a, b) => b.score - a.score);
     }
 
-    // Deterministic scannable-style SVG QR graphic representing the Join Code
-    function generateQRSvg(code) {
-      const size = 21;
-      const cell = 6;
-      const dim = size * cell;
-      let seed = parseInt(code, 10) || 482910;
-      const rand = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
-      let rects = '';
-      const drawFinder = (ox, oy) => {
-        for (let y = 0; y < 7; y++) {
-          for (let x = 0; x < 7; x++) {
-            const border = x === 0 || x === 6 || y === 0 || y === 6;
-            const inner = x >= 2 && x <= 4 && y >= 2 && y <= 4;
-            if (border || inner) rects += `<rect x="${(ox + x) * cell}" y="${(oy + y) * cell}" width="${cell}" height="${cell}" fill="#0b0b18"/>`;
-          }
-        }
-      };
-      drawFinder(0, 0);
-      drawFinder(size - 7, 0);
-      drawFinder(0, size - 7);
-      for (let y = 0; y < size; y++) {
-        for (let x = 0; x < size; x++) {
-          const inTL = x < 8 && y < 8;
-          const inTR = x >= size - 8 && y < 8;
-          const inBL = x < 8 && y >= size - 8;
-          if (!inTL && !inTR && !inBL && rand() > 0.45) {
-            rects += `<rect x="${x * cell}" y="${y * cell}" width="${cell}" height="${cell}" fill="#0b0b18"/>`;
-          }
-        }
-      }
-      return `<svg viewBox="0 0 ${dim} ${dim}" class="w-40 h-40 bg-white p-2 rounded-2xl shadow-lg">${rects}</svg>`;
+    function renderRoomQrCode() {
+      const container = document.getElementById('room-qr-code');
+      if (!container || !window.QRCode) return;
+      container.replaceChildren();
+      new window.QRCode(container, {
+        text: roomJoinUrl(),
+        width: 160,
+        height: 160,
+        colorDark: '#0b0b18',
+        colorLight: '#ffffff',
+        correctLevel: window.QRCode.CorrectLevel.H,
+      });
     }
 
     function renderBrandLogo(sizeOverride) {
       const sz = sizeOverride || state.branding.logoSize || 52;
       if (state.branding.logoUrl) {
-        return `<img src="${state.branding.logoUrl}" alt="Quiz Logo" style="height:${sz}px; width:auto;" class="rounded-xl object-contain" onerror="this.style.display='none'" />`;
+        return `<img src="${escapeHtml(state.branding.logoUrl)}" alt="Quiz Logo" style="height:${sz}px; width:auto;" class="rounded-xl object-contain" onerror="this.style.display='none'" />`;
       }
       return `<div style="width:${sz}px;height:${sz}px;" class="rounded-2xl bg-gradient-to-br from-purple-600 via-blue-600 to-amber-500 flex items-center justify-center shadow-lg font-display font-black text-white text-xl shrink-0">M</div>`;
     }
@@ -474,7 +717,7 @@
      *************************************************************************/
     function startQuestionTimer() {
       clearInterval(timerInterval);
-      if (state.phase !== 'question' || state.isPaused || state.showLeaderboardOverlay) return;
+      if (currentMode === 'player' || state.phase !== 'question' || state.isPaused || state.showLeaderboardOverlay) return;
       timerInterval = setInterval(() => {
         if (state.phase === 'question' && !state.isPaused && !state.showLeaderboardOverlay) {
           if (state.timerRemaining > 0) {
@@ -601,13 +844,45 @@
         reason,
       });
       saveState();
+      persistPlayer(p);
       render();
+    }
+
+    function adjustSortedPlayerScore(index, delta, reason) {
+      const player = getSortedPlayers()[index];
+      if (player) adjustPlayerScore(player.id, delta, reason);
+    }
+
+    function removeSortedParticipant(index) {
+      const player = getSortedPlayers()[index];
+      if (player) removeParticipant(player.id);
+    }
+
+    function warnFairPlayPlayer(index) {
+      const entry = state.fairPlayLog[index];
+      if (entry) showToast(`Discreet warning sent to ${entry.playerName}`, 'warn');
+    }
+
+    function disqualifyFairPlayPlayer(index) {
+      const entry = state.fairPlayLog[index];
+      if (!entry) return;
+      confirmAction('Disqualify Team', `Disqualify ${entry.playerName} from the quiz?`, () => {
+        const player = state.players.find(item => item.id === entry.playerId);
+        if (player) player.disqualified = true;
+        saveState();
+        render();
+      }, 'Disqualify', true);
     }
 
     function removeParticipant(playerId) {
       confirmAction('Remove Participant', 'Are you sure you want to remove this player/team from the live quiz?', () => {
         state.players = state.players.filter(p => p.id !== playerId);
         saveState();
+        if (roomInitialized && supabaseClient && UUID_PATTERN.test(playerId)) {
+          supabaseClient.from('quiz_players').delete().eq('room_code', roomCode).eq('id', playerId)
+            .then(({ error }) => { if (error) showSyncError('player removal', error); })
+            .catch(error => showSyncError('player removal', error));
+        }
         showToast('Participant removed.', 'info');
         render();
       }, 'Remove', true);
@@ -635,21 +910,10 @@
       if (!playerSession || state.phase !== 'question') return;
       const p = state.players.find(x => x.id === playerSession.id);
       if (!p) return;
-      p.warnings = (p.warnings || 0) + 1;
-      state.fairPlayLog.unshift({
-        id: 'fp_' + Date.now(),
-        playerId: p.id,
-        playerName: p.name,
-        event: eventDesc,
-        durationSec,
-        time: new Date().toLocaleTimeString(),
-        status: p.warnings >= state.settings.warnThreshold && state.settings.strictFairPlay ? 'Escalated' : 'Logged',
-      });
-      saveState();
+      submitFairPlayEvent(eventDesc, durationSec * 1000);
       if (currentMode === 'player') {
         showToast(`⚠️ Fair Play Notice: ${eventDesc}. This event is logged for the host.`, 'warn');
       }
-      render();
     }
 
     document.addEventListener('visibilitychange', () => {
@@ -674,6 +938,8 @@
      *************************************************************************/
     function switchMode(mode) {
       currentMode = mode;
+      if (mode === 'player') clearInterval(timerInterval);
+      else if (mode === 'host' && state.phase === 'question' && !state.isPaused && !state.showLeaderboardOverlay) startQuestionTimer();
       render();
     }
 
@@ -871,28 +1137,28 @@
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <span class="text-xs font-bold uppercase tracking-wider px-2.5 py-1 rounded-full bg-purple-600/30 text-purple-200 border border-purple-500/40">
-                    Phase: ${state.phase.toUpperCase()} ${state.showLeaderboardOverlay ? '• LEADERBOARD OVERLAY' : ''}
+                    Phase: ${escapeHtml(state.phase.toUpperCase())} ${state.showLeaderboardOverlay ? '• LEADERBOARD OVERLAY' : ''}
                   </span>
-                  <h2 class="font-display text-2xl font-bold mt-2">${r ? r.title : 'Lobby'}</h2>
+                  <h2 class="font-display text-2xl font-bold mt-2">${escapeHtml(r ? r.title : 'Lobby')}</h2>
                 </div>
                 <div class="text-right">
                   <div class="text-xs text-slate-400">JOIN CODE</div>
-                  <div class="font-display text-3xl font-black tracking-widest text-amber-400">${state.joinCode}</div>
+                  <div class="font-display text-3xl font-black tracking-widest text-amber-400">${escapeHtml(state.joinCode)}</div>
                 </div>
               </div>
 
               ${q && state.phase === 'question' ? `
                 <div class="p-5 rounded-2xl bg-black/35 border border-white/10">
                   <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
-                    <span>Question ${state.currentQuestionIdx + 1} of ${r.questions.length} • ${q.roundType} • ${q.difficulty}</span>
+                    <span>Question ${state.currentQuestionIdx + 1} of ${r.questions.length} • ${escapeHtml(q.roundType)} • ${escapeHtml(q.difficulty)}</span>
                     <span class="font-bold text-amber-400 js-timer-val">${state.timerRemaining}s</span>
                   </div>
-                  <p class="text-lg font-semibold text-white">${q.text}</p>
-                  <p class="text-xs text-emerald-400 mt-3">Correct Answer (Host View): <strong>${q.answer}</strong></p>
+                  <p class="text-lg font-semibold text-white">${escapeHtml(q.text)}</p>
+                  <p class="text-xs text-emerald-400 mt-3">Correct Answer (Host View): <strong>${escapeHtml(q.answer)}</strong></p>
                 </div>
               ` : `
                 <div class="p-6 rounded-2xl bg-black/35 border border-white/10 text-center text-slate-300">
-                  <p class="text-lg font-semibold">${state.phase === 'lobby' ? 'Waiting in Lobby — Press Start Quiz when players have joined.' : `Currently in ${state.phase.toUpperCase()} mode.`}</p>
+                  <p class="text-lg font-semibold">${state.phase === 'lobby' ? 'Waiting in Lobby — Press Start Quiz when players have joined.' : `Currently in ${escapeHtml(state.phase.toUpperCase())} mode.`}</p>
                 </div>
               `}
 
@@ -974,8 +1240,8 @@
                 ${state.rounds.map((rd, idx) => `
                   <div class="p-3 rounded-xl bg-black/35 border border-white/10 flex items-center justify-between">
                     <div>
-                      <div class="font-semibold text-sm">${rd.title}</div>
-                      <div class="text-xs text-amber-400">${rd.badge} • ${rd.questions.length} question(s)</div>
+                      <div class="font-semibold text-sm">${escapeHtml(rd.title)}</div>
+                      <div class="text-xs text-amber-400">${escapeHtml(rd.badge)} • ${rd.questions.length} question(s)</div>
                     </div>
                     <span class="text-xs px-2 py-1 rounded bg-white/10">R${idx+1}</span>
                   </div>
@@ -989,7 +1255,7 @@
                 <span class="text-xs text-slate-400">${filteredBank.length} items</span>
               </div>
               <div class="flex gap-2">
-                <input type="text" placeholder="Search questions..." value="${bankSearch}" oninput="bankSearch=this.value;render();" class="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm" />
+                <input type="text" placeholder="Search questions..." value="${escapeHtml(bankSearch)}" oninput="bankSearch=this.value;render();" class="flex-1 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm" />
                 <select onchange="bankFilterCat=this.value;render();" class="px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-sm">
                   ${categories.map(c => `<option ${bankFilterCat===c?'selected':''}>${c}</option>`).join('')}
                 </select>
@@ -998,9 +1264,9 @@
                 ${filteredBank.map(item => `
                   <div class="p-3 rounded-xl bg-black/35 border border-white/10 flex items-start justify-between gap-3">
                     <div>
-                      <div class="text-[11px] font-bold text-purple-300">${item.roundType} • ${item.difficulty} • ${item.format.toUpperCase()}</div>
-                      <div class="text-sm text-white mt-0.5">${item.text}</div>
-                      <div class="text-xs text-emerald-400 mt-0.5">Ans: ${item.answer}</div>
+                      <div class="text-[11px] font-bold text-purple-300">${escapeHtml(item.roundType)} • ${escapeHtml(item.difficulty)} • ${escapeHtml(item.format.toUpperCase())}</div>
+                      <div class="text-sm text-white mt-0.5">${escapeHtml(item.text)}</div>
+                      <div class="text-xs text-emerald-400 mt-0.5">Ans: ${escapeHtml(item.answer)}</div>
                     </div>
                     <button onclick="state.rounds[0].questions.push(QUESTION_BANK.find(x=>x.id==='${item.id}'));saveState();showToast('Added to Round 1!','success');render();" class="shrink-0 px-3 py-1.5 rounded-lg bg-purple-600/40 hover:bg-purple-600 text-xs font-bold">+ Add</button>
                   </div>
@@ -1020,17 +1286,17 @@
                   <div class="p-3.5 rounded-xl bg-black/35 border border-white/10 flex flex-wrap items-center justify-between gap-3">
                     <div class="flex items-center gap-3">
                       <span class="w-7 h-7 rounded-full bg-white/10 flex items-center justify-center font-bold text-xs">#${idx+1}</span>
-                      ${p.photo ? `<img src="${p.photo}" class="w-9 h-9 rounded-full object-cover border border-purple-400" />` : `<div class="w-9 h-9 rounded-full bg-purple-700/50 flex items-center justify-center text-sm">👤</div>`}
+                      ${p.photo ? `<img src="${escapeHtml(p.photo)}" class="w-9 h-9 rounded-full object-cover border border-purple-400" />` : `<div class="w-9 h-9 rounded-full bg-purple-700/50 flex items-center justify-center text-sm">👤</div>`}
                       <div>
-                        <div class="font-bold text-sm">${p.name} ${p.disqualified ? '<span class="text-xs text-red-400">(DQ)</span>' : ''}</div>
+                        <div class="font-bold text-sm">${escapeHtml(p.name)} ${p.disqualified ? '<span class="text-xs text-red-400">(DQ)</span>' : ''}</div>
                         <div class="text-xs text-slate-400">${p.photo ? '📷 Photo uploaded' : 'No photo'} • Warnings: ${p.warnings || 0}</div>
                       </div>
                     </div>
                     <div class="flex items-center gap-2">
-                      <span class="font-display text-xl font-black text-amber-400 mr-2">${p.score} pts</span>
-                      <button onclick="adjustPlayerScore('${p.id}', 50, 'Bonus')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600/30 hover:bg-emerald-600 text-xs font-bold">+50</button>
-                      <button onclick="adjustPlayerScore('${p.id}', -50, 'Penalty')" class="px-2.5 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600 text-xs font-bold">-50</button>
-                      <button onclick="removeParticipant('${p.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-600/30 hover:bg-red-600 text-xs font-bold">✕</button>
+                      <span class="font-display text-xl font-black text-amber-400 mr-2">${escapeHtml(p.score)} pts</span>
+                      <button onclick="adjustSortedPlayerScore(${idx}, 50, 'Bonus')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600/30 hover:bg-emerald-600 text-xs font-bold">+50</button>
+                      <button onclick="adjustSortedPlayerScore(${idx}, -50, 'Penalty')" class="px-2.5 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600 text-xs font-bold">-50</button>
+                      <button onclick="removeSortedParticipant(${idx})" class="px-2.5 py-1.5 rounded-lg bg-red-600/30 hover:bg-red-600 text-xs font-bold">✕</button>
                     </div>
                   </div>
                 `).join('')}
@@ -1041,8 +1307,8 @@
               <div class="max-h-72 overflow-y-auto space-y-2 text-xs">
                 ${state.scoreHistory.map(h => `
                   <div class="p-2.5 rounded-lg bg-black/30 border border-white/5 flex justify-between">
-                    <div><strong class="text-white">${h.player}</strong> <span class="text-slate-400">(${h.reason})</span></div>
-                    <span class="font-bold ${h.delta.startsWith('+') ? 'text-emerald-400' : 'text-red-400'}">${h.delta}</span>
+                    <div><strong class="text-white">${escapeHtml(h.player)}</strong> <span class="text-slate-400">(${escapeHtml(h.reason)})</span></div>
+                    <span class="font-bold ${String(h.delta).startsWith('+') ? 'text-emerald-400' : 'text-red-400'}">${escapeHtml(h.delta)}</span>
                   </div>
                 `).join('')}
               </div>
@@ -1063,15 +1329,15 @@
               </label>
             </div>
             <div class="space-y-2">
-              ${state.fairPlayLog.map(fp => `
+              ${state.fairPlayLog.map((fp, index) => `
                 <div class="p-3.5 rounded-xl bg-black/35 border border-amber-500/20 flex flex-wrap items-center justify-between gap-3 text-sm">
                   <div>
-                    <strong class="text-amber-300">${fp.playerName}</strong> — ${fp.event}
-                    <div class="text-xs text-slate-400">${fp.time} • Status: ${fp.status}</div>
+                    <strong class="text-amber-300">${escapeHtml(fp.playerName)}</strong> — ${escapeHtml(fp.event)}
+                    <div class="text-xs text-slate-400">${escapeHtml(fp.time)} • Status: ${escapeHtml(fp.status)}</div>
                   </div>
                   <div class="flex gap-2">
-                    <button onclick="showToast('Discreet warning sent to ${fp.playerName}','warn')" class="px-3 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600 text-xs font-bold">Warn</button>
-                    <button onclick="confirmAction('Disqualify Team','Disqualify ${fp.playerName} from the quiz?',()=>{const p=state.players.find(x=>x.id==='${fp.playerId}');if(p)p.disqualified=true;saveState();render();},'Disqualify',true)" class="px-3 py-1 rounded-lg bg-red-600/30 hover:bg-red-600 text-xs font-bold">DQ</button>
+                    <button onclick="warnFairPlayPlayer(${index})" class="px-3 py-1 rounded-lg bg-amber-600/30 hover:bg-amber-600 text-xs font-bold">Warn</button>
+                    <button onclick="disqualifyFairPlayPlayer(${index})" class="px-3 py-1 rounded-lg bg-red-600/30 hover:bg-red-600 text-xs font-bold">DQ</button>
                   </div>
                 </div>
               `).join('') || '<p class="text-slate-400 text-sm">No incidents recorded yet.</p>'}
@@ -1106,7 +1372,7 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label class="text-xs text-slate-400 font-semibold">Quiz Name</label>
-                <input type="text" value="${state.branding.quizName}" oninput="state.branding.quizName=this.value;saveState();" class="w-full mt-1 px-4 py-2.5 rounded-xl bg-black/40 border border-white/10" />
+                <input type="text" value="${escapeHtml(state.branding.quizName)}" oninput="state.branding.quizName=this.value;saveState();" class="w-full mt-1 px-4 py-2.5 rounded-xl bg-black/40 border border-white/10" />
               </div>
               <div>
                 <label class="text-xs text-slate-400 font-semibold">Upload Logo (PNG/JPG/SVG)</label>
@@ -1137,7 +1403,7 @@
             <div class="flex items-center gap-3">
               ${renderBrandLogo(46)}
               <div>
-                <h1 class="font-display text-lg sm:text-xl font-extrabold leading-tight">${state.branding.quizName}</h1>
+                <h1 class="font-display text-lg sm:text-xl font-extrabold leading-tight">${escapeHtml(state.branding.quizName)}</h1>
                 <p class="text-xs text-slate-400">Magick Entertainments • Quizmaster Dashboard</p>
               </div>
             </div>
@@ -1185,9 +1451,9 @@
                 <div class="flex items-center justify-between p-4 rounded-2xl ${i===0 ? 'bg-gradient-to-r from-amber-500/30 to-purple-600/30 border border-amber-400/50' : 'bg-black/40 border border-white/10'}">
                   <div class="flex items-center gap-4">
                     <span class="font-display text-3xl font-black w-12 text-center ${i===0?'text-amber-400':'text-slate-300'}">#${i+1}</span>
-                    <span class="font-display text-2xl font-bold">${p.name}</span>
+                    <span class="font-display text-2xl font-bold">${escapeHtml(p.name)}</span>
                   </div>
-                  <span class="font-display text-3xl font-black text-white">${p.score} pts</span>
+                  <span class="font-display text-3xl font-black text-white">${escapeHtml(p.score)} pts</span>
                 </div>
               `).join('')}
             </div>
@@ -1198,14 +1464,14 @@
           <div class="max-w-6xl w-full mx-auto grid grid-cols-1 lg:grid-cols-2 gap-8 items-center animate-pop">
             <div class="text-center lg:text-left space-y-5">
               <div class="flex items-center justify-center lg:justify-start gap-4">${renderBrandLogo(80)}</div>
-              <h1 class="font-display text-5xl sm:text-6xl font-black leading-tight bg-gradient-to-r from-white via-purple-200 to-amber-300 bg-clip-text text-transparent">${state.branding.quizName}</h1>
+              <h1 class="font-display text-5xl sm:text-6xl font-black leading-tight bg-gradient-to-r from-white via-purple-200 to-amber-300 bg-clip-text text-transparent">${escapeHtml(state.branding.quizName)}</h1>
               <p class="text-xl text-slate-300">Join on your phone — <strong>no app download required!</strong></p>
               <div class="inline-flex items-center gap-6 p-6 rounded-3xl glass-panel border border-purple-500/30 glow-purple">
-                ${generateQRSvg(state.joinCode)}
+                <div id="room-qr-code" class="w-40 h-40 bg-white p-2 rounded-2xl shadow-lg"></div>
                 <div class="text-left">
                   <div class="text-xs font-bold uppercase tracking-widest text-purple-300">JOINING CODE</div>
-                  <div class="font-display text-5xl sm:text-6xl font-black tracking-widest text-amber-400">${state.joinCode}</div>
-                  <div class="text-sm text-slate-400 mt-1">magickquiz.live</div>
+                  <div class="font-display text-5xl sm:text-6xl font-black tracking-widest text-amber-400">${escapeHtml(state.joinCode)}</div>
+                  <a href="${escapeHtml(roomJoinUrl())}" class="text-xs text-slate-400 mt-1 underline break-all">${escapeHtml(roomJoinUrl())}</a>
                 </div>
               </div>
             </div>
@@ -1217,8 +1483,8 @@
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 ${state.players.map(p => `
                   <div class="p-3.5 rounded-2xl bg-black/40 border border-white/10 flex items-center gap-3">
-                    ${p.photo ? `<img src="${p.photo}" class="w-10 h-10 rounded-full object-cover" />` : `<div class="w-10 h-10 rounded-full bg-gradient-to-br from-purple-600 to-blue-600 flex items-center justify-center font-bold">${p.name.charAt(0)}</div>`}
-                    <span class="font-bold truncate">${p.name}</span>
+                    ${p.photo ? `<img src="${escapeHtml(p.photo)}" class="w-10 h-10 rounded-full object-cover" />` : `<div class="w-10 h-10 rounded-full bg-gradient-to-br from-purple-600 to-blue-600 flex items-center justify-center font-bold">${escapeHtml(p.name.charAt(0))}</div>`}
+                    <span class="font-bold truncate">${escapeHtml(p.name)}</span>
                   </div>
                 `).join('')}
               </div>
@@ -1229,18 +1495,18 @@
         mainView = `
           <div class="max-w-5xl w-full mx-auto space-y-6 animate-pop text-center">
             <div class="flex flex-wrap items-center justify-center gap-3">
-              <span class="px-4 py-1.5 rounded-full bg-purple-600/40 border border-purple-400/40 text-sm font-bold uppercase">${r.title}</span>
-              <span class="px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-sm font-black">${r.badge}</span>
+              <span class="px-4 py-1.5 rounded-full bg-purple-600/40 border border-purple-400/40 text-sm font-bold uppercase">${escapeHtml(r.title)}</span>
+              <span class="px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 text-sm font-black">${escapeHtml(r.badge)}</span>
             </div>
 
             <div class="glass-panel rounded-3xl p-8 sm:p-12 border border-white/15 shadow-2xl relative">
-              ${q.emoji ? `<div class="text-6xl sm:text-7xl mb-4">${q.emoji}</div>` : ''}
+              ${q.emoji ? `<div class="text-6xl sm:text-7xl mb-4">${escapeHtml(q.emoji)}</div>` : ''}
               ${q.audioId ? `
                 <div class="flex items-end justify-center gap-2 h-16 mb-6 ${state.audioState.playing ? '' : 'wave-paused'}">
                   ${Array.from({length: 14}, (_, i) => `<div class="wave-bar w-3 rounded-full bg-gradient-to-t from-purple-500 to-amber-400" style="animation-delay:${i*0.06}s"></div>`).join('')}
                 </div>
               ` : ''}
-              <h2 class="font-display text-3xl sm:text-5xl font-extrabold leading-tight text-white">${q.text}</h2>
+              <h2 class="font-display text-3xl sm:text-5xl font-extrabold leading-tight text-white">${escapeHtml(q.text)}</h2>
 
               <!-- Circular Countdown Timer -->
               <div class="mt-8 flex justify-center">
@@ -1268,11 +1534,11 @@
         const rq = rr?.questions[state.revealQuestionIdx];
         mainView = `
           <div class="max-w-4xl w-full mx-auto glass-panel rounded-3xl p-10 text-center border border-indigo-500/40 animate-pop space-y-6">
-            <span class="px-4 py-1.5 rounded-full bg-indigo-600/40 text-sm font-bold uppercase">FULL ANSWER REVEAL • ${rr?.title}</span>
-            <h2 class="font-display text-3xl sm:text-4xl font-extrabold">${rq?.text}</h2>
+            <span class="px-4 py-1.5 rounded-full bg-indigo-600/40 text-sm font-bold uppercase">FULL ANSWER REVEAL • ${escapeHtml(rr?.title)}</span>
+            <h2 class="font-display text-3xl sm:text-4xl font-extrabold">${escapeHtml(rq?.text)}</h2>
             <div class="p-6 rounded-2xl bg-emerald-600/20 border border-emerald-400/50">
               <div class="text-xs uppercase tracking-widest text-emerald-300 font-bold">Correct Answer</div>
-              <div class="font-display text-4xl sm:text-5xl font-black text-emerald-400 mt-1">${rq?.answer}</div>
+              <div class="font-display text-4xl sm:text-5xl font-black text-emerald-400 mt-1">${escapeHtml(rq?.answer)}</div>
             </div>
             <div class="flex justify-center gap-3">
               <button onclick="stepReveal(-1)" class="px-6 py-3 rounded-xl bg-white/10 hover:bg-white/20 font-bold">⏮ Prev Answer</button>
@@ -1290,7 +1556,7 @@
                 const p = sorted[idx];
                 if (!p) return '<div></div>';
                 const h = idx === 0 ? 'h-48 bg-gradient-to-t from-amber-600 to-yellow-400' : idx === 1 ? 'h-36 bg-slate-400/60' : 'h-28 bg-amber-800/70';
-                return `<div class="space-y-2"><div class="font-display text-xl font-bold truncate">${p.name}</div><div class="text-amber-300 font-black">${p.score} pts</div><div class="${h} rounded-t-2xl flex items-center justify-center font-display text-4xl font-black text-black/80">#${idx+1}</div></div>`;
+                return `<div class="space-y-2"><div class="font-display text-xl font-bold truncate">${escapeHtml(p.name)}</div><div class="text-amber-300 font-black">${escapeHtml(p.score)} pts</div><div class="${h} rounded-t-2xl flex items-center justify-center font-display text-4xl font-black text-black/80">#${idx+1}</div></div>`;
               }).join('')}
             </div>
           </div>
@@ -1299,7 +1565,7 @@
         mainView = `
           <div class="max-w-3xl w-full mx-auto glass-panel rounded-3xl p-12 text-center animate-pop">
             <h2 class="font-display text-4xl font-black text-purple-300">☕ Entertainment Break</h2>
-            <p class="text-xl text-slate-300 mt-4">${state.breakMessage}</p>
+            <p class="text-xl text-slate-300 mt-4">${escapeHtml(state.breakMessage)}</p>
           </div>
         `;
       }
@@ -1313,40 +1579,76 @@
     }
 
     // 3) PLAYER MOBILE INTERFACE
-    function joinAsPlayer(e) {
+    async function joinAsPlayer(e) {
       e.preventDefault();
+      if (!roomInitialized || !supabaseClient) {
+        showSyncError('player join', 'Supabase is unavailable.');
+        return;
+      }
       const code = document.getElementById('join-code').value.trim();
       const name = document.getElementById('join-name').value.trim();
-      if (code !== state.joinCode) { showToast('Invalid joining code! Try ' + state.joinCode, 'danger'); return; }
+      if (code.toUpperCase() !== roomCode.toUpperCase()) { showToast('Invalid joining code! Try ' + roomCode, 'danger'); return; }
       if (!name) { showToast('Please enter a player or team name.', 'warn'); return; }
       if (state.players.some(p => p.name.toLowerCase() === name.toLowerCase())) {
         showToast('That team name is already taken! Please choose another.', 'warn'); return;
       }
-      const id = 'p_' + Date.now();
+      const id = crypto.randomUUID();
       const player = { id, name, score: 0, prevRank: state.players.length + 1, photo: window._tempPlayerPhoto || '', consented: true, warnings: 0, disqualified: false, joinedAt: Date.now() };
-      state.players.push(player);
-      playerSession = { id, name };
-      localStorage.setItem(PLAYER_SESSION_KEY, JSON.stringify(playerSession));
-      saveState();
-      showToast(`Welcome, ${name}! You're in the lobby.`, 'success');
-      render();
+      try {
+        const { error } = await supabaseClient.from('quiz_players').insert({
+          id,
+          room_code: roomCode,
+          name,
+          photo_url: player.photo || null,
+          score: 0,
+        });
+        if (error) {
+          showSyncError('player join', error);
+          return;
+        }
+        if (!state.players.some(existing => existing.id === player.id)) state.players.push(player);
+        playerSession = { id, name, roomCode };
+        localStorage.setItem(PLAYER_SESSION_KEY, JSON.stringify(playerSession));
+        showToast(`Welcome, ${name}! You're in the lobby.`, 'success');
+        render();
+      } catch (error) {
+        showSyncError('player join', error);
+      }
     }
 
-    function submitPlayerAnswer(answerVal) {
+    async function submitPlayerAnswer(answerVal) {
       if (!playerSession || state.phase !== 'question') return;
+      if (!roomInitialized || !supabaseClient) {
+        showSyncError('answer submission', 'Supabase is unavailable.');
+        return;
+      }
       if (state.timerRemaining <= 0) { showToast('Time expired! Submission locked.', 'danger'); return; }
       const q = getCurrentQuestion();
-      const r = getCurrentRound();
       const subKey = `${state.currentRoundIdx}_${state.currentQuestionIdx}_${playerSession.id}`;
-      if (state.submissions[subKey]) { showToast('Answer already submitted!', 'info'); return; }
+      if (state.submissions[subKey] || pendingAnswerKeys.has(subKey)) { showToast('Answer already submitted!', 'info'); return; }
+      pendingAnswerKeys.add(subKey);
+      try {
+        const { error } = await supabaseClient.from('quiz_answers').insert({
+          id: crypto.randomUUID(),
+          room_code: roomCode,
+          player_id: playerSession.id,
+          question_id: q.id,
+          answer: answerVal,
+        });
+        if (error) {
+          showSyncError('answer submission', error);
+          return;
+        }
+      } catch (error) {
+        showSyncError('answer submission', error);
+        return;
+      } finally {
+        pendingAnswerKeys.delete(subKey);
+      }
       const isCorrect = q.format === 'short'
         ? answerVal.trim().toLowerCase() === q.answer.toLowerCase()
         : answerVal === q.answer;
-      const mult = r.multiplier || 1;
-      const pts = isCorrect ? (q.points * mult) + (state.settings.speedBonus ? state.timerRemaining * 2 : 0) : 0;
-      state.submissions[subKey] = { playerId: playerSession.id, answer: answerVal, correct: isCorrect, pointsAwarded: pts, basePoints: q.points * mult, timestamp: Date.now() };
-      if (pts > 0) adjustPlayerScore(playerSession.id, pts, `Answered Q${state.currentQuestionIdx+1}`);
-      saveState();
+      state.submissions[subKey] = { playerId: playerSession.id, answer: answerVal, correct: isCorrect, pointsAwarded: 0, basePoints: q.points, timestamp: Date.now() };
       showToast('Answer locked in! ✅', 'success');
       render();
     }
@@ -1358,10 +1660,10 @@
             <form onsubmit="joinAsPlayer(event)" class="glass-panel rounded-3xl max-w-sm w-full p-6 border border-white/15 space-y-4 animate-pop">
               <div class="text-center">
                 <div class="flex justify-center mb-3">${renderBrandLogo(56)}</div>
-                <h1 class="font-display text-2xl font-black">${state.branding.quizName}</h1>
+                <h1 class="font-display text-2xl font-black">${escapeHtml(state.branding.quizName)}</h1>
                 <p class="text-xs text-slate-400">No download required • Enter code to play</p>
               </div>
-              <input id="join-code" value="${state.joinCode}" placeholder="6-Digit Code" class="w-full px-4 py-3.5 rounded-xl bg-black/40 border border-white/15 text-center font-display text-2xl font-black tracking-widest text-amber-400" />
+              <input id="join-code" value="${escapeHtml(state.joinCode)}" placeholder="6-Digit Code" class="w-full px-4 py-3.5 rounded-xl bg-black/40 border border-white/15 text-center font-display text-2xl font-black tracking-widest text-amber-400" />
               <input id="join-name" placeholder="Your Player or Team Name" class="w-full px-4 py-3.5 rounded-xl bg-black/40 border border-white/15 text-white" />
               <div class="text-xs text-slate-400 bg-black/30 p-3 rounded-xl border border-white/10 space-y-1">
                 <label class="font-semibold text-white block">Optional Photo (Comedy Animations)</label>
@@ -1377,29 +1679,40 @@
       const q = getCurrentQuestion();
       const subKey = `${state.currentRoundIdx}_${state.currentQuestionIdx}_${playerSession.id}`;
       const mySub = state.submissions[subKey];
+      const sorted = getSortedPlayers();
 
       return `
         <div class="max-w-md mx-auto p-4 min-h-screen flex flex-col justify-center gap-4">
           <div class="glass-panel rounded-2xl p-4 flex items-center justify-between">
             <div>
-              <div class="font-bold text-sm">${playerSession.name}</div>
-              <div class="text-xs text-amber-400">Code: ${state.joinCode}</div>
+              <div class="font-bold text-sm">${escapeHtml(playerSession.name)}</div>
+              <div class="text-xs text-amber-400">Code: ${escapeHtml(state.joinCode)}</div>
             </div>
             <button onclick="playerSession=null;localStorage.removeItem(PLAYER_SESSION_KEY);render();" class="text-xs text-slate-400 hover:text-white">Leave</button>
           </div>
 
           <div class="glass-panel rounded-3xl p-6 space-y-5 border border-white/15">
-            ${state.phase === 'question' && q ? `
+            ${state.showLeaderboardOverlay ? `
+              <div class="space-y-3">
+                <h2 class="font-display text-xl font-black text-center text-amber-400">📊 LIVE LEADERBOARD</h2>
+                ${sorted.map((player, index) => `
+                  <div class="flex items-center justify-between p-3 rounded-xl ${player.id === playerSession.id ? 'bg-purple-600/30 border border-purple-400/40' : 'bg-black/30'}">
+                    <span class="font-semibold">${index + 1}. ${escapeHtml(player.name)}</span>
+                    ${state.settings.leaderboardPointsVisible ? `<span class="font-bold text-amber-400">${escapeHtml(player.score)} pts</span>` : ''}
+                  </div>
+                `).join('')}
+              </div>
+            ` : state.phase === 'question' && q ? `
               <div class="flex justify-between text-xs font-bold">
-                <span class="text-purple-300 uppercase">${q.roundType}</span>
+                <span class="text-purple-300 uppercase">${escapeHtml(q.roundType)}</span>
                 <span class="text-amber-400 js-timer-val">${state.timerRemaining}s</span>
               </div>
-              <h2 class="font-display text-xl font-bold">${q.text}</h2>
+              <h2 class="font-display text-xl font-bold">${escapeHtml(q.text)}</h2>
               ${mySub ? `
                 <div class="p-6 rounded-2xl bg-emerald-600/20 border border-emerald-400/40 text-center">
                   <div class="text-3xl mb-1">✅</div>
                   <div class="font-bold text-emerald-300">Answer Submitted!</div>
-                  <div class="text-xs text-slate-300 mt-1">You answered: ${mySub.answer}</div>
+                  <div class="text-xs text-slate-300 mt-1">You answered: ${escapeHtml(mySub.answer)}</div>
                 </div>
               ` : state.timerRemaining <= 0 ? `
                 <div class="p-6 rounded-2xl bg-red-600/20 border border-red-400/40 text-center font-bold text-red-300">⏱️ Time Up — Submissions Locked</div>
@@ -1411,8 +1724,8 @@
               ` : `
                 <div class="grid grid-cols-1 gap-3">
                   ${q.options.map((opt, idx) => `
-                    <button onclick="submitPlayerAnswer('${opt.replace(/'/g, "\\'")}')" class="w-full py-4 px-5 rounded-2xl text-left font-bold text-white transition active:scale-95 ${['bg-purple-600/80 hover:bg-purple-500','bg-blue-600/80 hover:bg-blue-500','bg-amber-600/80 hover:bg-amber-500','bg-emerald-600/80 hover:bg-emerald-500'][idx%4]}">
-                      ${opt}
+                    <button onclick="submitPlayerAnswer(getCurrentQuestion().options[${idx}])" class="w-full py-4 px-5 rounded-2xl text-left font-bold text-white transition active:scale-95 ${['bg-purple-600/80 hover:bg-purple-500','bg-blue-600/80 hover:bg-blue-500','bg-amber-600/80 hover:bg-amber-500','bg-emerald-600/80 hover:bg-emerald-500'][idx%4]}">
+                      ${escapeHtml(opt)}
                     </button>
                   `).join('')}
                 </div>
@@ -1446,12 +1759,18 @@
 
       if (currentMode === 'bigscreen' && (state.phase === 'animation' || state.phase === 'finale')) startComedyCanvas();
       if (currentMode === 'bigscreen' && state.phase === 'final_leaderboard') startConfettiCanvas();
+      if (currentMode === 'bigscreen' && state.phase === 'lobby') renderRoomQrCode();
     }
 
-    window.onload = function () {
+    window.onload = async function () {
       applyTheme();
       render();
-      if (state.phase === 'question' && !state.isPaused && !state.showLeaderboardOverlay) startQuestionTimer();
+      try {
+        await initializeSupabase();
+      } catch (error) {
+        showSyncError('initialization', error);
+      }
+      if (currentMode === 'host' && state.phase === 'question' && !state.isPaused && !state.showLeaderboardOverlay) startQuestionTimer();
     };
   </script>
 </body>
